@@ -25,6 +25,7 @@
         <span class="chip">空闲槽 <b>{{ state.stats.free_slots }}</b>（目标 0 时区外仅 #15）</span>
       {% endif %}
       <span class="chip">新VM槽 <b>{{ state.stats.new_vm_slots }}</b></span>
+      <span class="chip">压缩池 <b>{{ state.pool.used }}/{{ state.pool.cap }}</b> 字节 · {{ state.pool.page_count }} 页</span>
     </div>
   </div>
   <form method="post" action="{{ url_for('ui_reset') }}"
@@ -108,7 +109,144 @@
       <span class="l-clean">原 VM 干净缓存</span>
       <span class="l-dirty">原 VM 脏缓存</span>
       <span class="l-new">已分配新 VM</span>
+      <span class="l-pool">压缩池页（不在 16 槽内）</span>
       <span>蓝色描边为当前 4 槽目标区；缺页重缓存只会使用目标区之外的空槽。</span>
+    </div>
+  </section>
+
+  {% set pool = state.pool %}
+  {% set shrink = state.current_shrink %}
+  <section class="panel" id="pool">
+    <h2>压缩池（后备盘写回吃紧时按页号换出）</h2>
+    <p class="small muted">
+      池页是原 VM 驻留页的无损 zlib 压缩副本，按<b>压缩字节</b>计入占用；
+      正文压缩并存妥后才腾出原槽。来宾仍按原页号读写：池页现场解压/改写，
+      <b>不访问后备盘</b>。其他缺页仍在整理区外空槽建缓存，无空槽则直读直写后备盘。
+    </p>
+
+    <div class="pool-meter">
+      <div class="pool-meter-head">
+        <span>池占用 <b>{{ pool.used }}</b> / 上限 <b>{{ pool.cap }}</b> 字节
+          （剩余 {{ pool.available }}）· 池中 {{ pool.page_count }} 页 · {{ pool.compression }}</span>
+      </div>
+      <div class="meter-track">
+        <div class="meter-fill"
+             style="width: {{ (100 * pool.used / pool.cap) if pool.cap > 0 else 0 }}%"></div>
+      </div>
+    </div>
+
+    <div class="grid-two">
+      <div>
+        <h3>按页号换出原 VM 驻留页</h3>
+        <form method="post" action="{{ url_for('ui_pool_swap_out') }}">
+          <label class="field">页号（多个用逗号分隔，如 <code>0,2</code>）
+            <input type="text" name="page_ids" placeholder="0,2" required>
+          </label>
+          <div class="btn-row">
+            <button type="submit">换出到压缩池</button>
+          </div>
+          <p class="small muted">
+            整批一起判断：任一页压缩后放不下则整批失败，正文和占用照旧，原槽不释放。
+          </p>
+        </form>
+
+        <h3>设定压缩池字节上限</h3>
+        <form method="post" action="{{ url_for('ui_pool_cap') }}">
+          <div class="form-grid">
+            <label class="field">新上限（字节）
+              <input type="number" name="cap" min="0" max="{{ 16 * 4096 }}"
+                     value="{{ pool.cap }}" required>
+            </label>
+          </div>
+          <div class="quick-pages">
+            {% for c in state.choices.pool_caps %}
+              <button class="ghost" type="submit" name="cap" value="{{ c }}"
+                      formaction="{{ url_for('ui_pool_cap') }}">{{ c }}</button>
+            {% endfor %}
+          </div>
+          <div class="btn-row">
+            <button class="secondary" type="submit">应用上限</button>
+          </div>
+          <p class="small muted">
+            上调/维持立即生效；下调时先解压准备一批池页并<b>暂停提交</b>，
+            来宾可继续读写，提交时按最新正文、槽位和整理区重选，新上限与整批页位一起生效。
+          </p>
+        </form>
+      </div>
+
+      <div>
+        <h3>池中页位</h3>
+        {% if pool.pages %}
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>页号</th><th>压缩字节</th><th>原长</th><th>原槽</th><th>脏</th></tr>
+              </thead>
+              <tbody>
+                {% for p in pool.pages %}
+                  <tr>
+                    <td class="mono">P{{ '%02d'|format(p.page_id) }}</td>
+                    <td>{{ p.compressed_len }}</td>
+                    <td>{{ p.raw_len }}</td>
+                    <td>#{{ '%02d'|format(p.origin_slot) if p.origin_slot is not none else '—' }}</td>
+                    <td>{{ '脏' if p.dirty else '干净' }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <div class="info-box">压缩池当前为空。先在左侧按页号换入驻留页。</div>
+        {% endif %}
+
+        {% if shrink and shrink.status in ['paused', 'rejected'] %}
+          <h3>待提交缩池 #{{ shrink.id }}
+            <span class="status paused">
+              {% if shrink.status == 'rejected' %}已作废（旧上限）{% else %}暂停提交中{% endif %}
+            </span>
+          </h3>
+          <div class="info-box">
+            旧上限 <b>{{ shrink.old_cap }}</b> → 新上限 <b>{{ shrink.new_cap }}</b> 字节。
+            已解压准备 {{ shrink.staged_items | length }} 个待迁页；提交时若来宾改过待迁页或占了原定空槽，
+            会按最新状态重选，重新准备不阻塞来宾读写。
+          </div>
+          {% if shrink.prepared_plan %}
+            <ul class="plan-list">
+              {% for it in shrink.prepared_plan.planned_items %}
+                <li class="move">
+                  P{{ '%02d'|format(it.page_id) }}（{{ it.compressed_len }} 压缩字节）
+                  → 区外空槽 #{{ '%02d'|format(it.target_slot) }}
+                </li>
+              {% endfor %}
+            </ul>
+          {% endif %}
+          {% if shrink.status == 'paused' %}
+            <form method="post" action="{{ url_for('ui_pool_shrink_resume') }}">
+              <input type="hidden" name="shrink_id" value="{{ shrink.id }}">
+              <div class="btn-row">
+                <button class="success" type="submit">继续：按最新状态重选并提交</button>
+              </div>
+            </form>
+          {% endif %}
+          <form method="post" action="{{ url_for('ui_pool_shrink_cancel') }}">
+            <input type="hidden" name="shrink_id" value="{{ shrink.id }}">
+            <div class="btn-row">
+              <button class="ghost" type="submit">作废本次缩池（沿用旧上限）</button>
+            </div>
+          </form>
+          {% if shrink.error %}<div class="error-box">{{ shrink.error }}</div>{% endif %}
+        {% elif shrink and shrink.status == 'applied' and shrink.result %}
+          <h3>最近缩池 #{{ shrink.id }} <span class="status allocated">已提交</span></h3>
+          <div class="success-box">
+            上限 {{ shrink.result.old_cap }} → {{ shrink.result.new_cap }}；
+            整批迁出 {{ shrink.result.migrated | length }} 页，
+            池占用 {{ shrink.result.used_before }} → {{ shrink.result.used_after }} 字节。
+          </div>
+        {% elif shrink and shrink.status == 'void_restart' %}
+          <h3>最近缩池 #{{ shrink.id }} <span class="status cancelled">重启作废</span></h3>
+          <div class="error-box">提交前重启，本次缩池作废，沿用旧上限 {{ shrink.old_cap }}；已成功的来宾改写保留。</div>
+        {% endif %}
+      </div>
     </div>
   </section>
 
@@ -267,7 +405,8 @@
     <section class="panel" id="vm">
       <h2>2. 原虚拟机按磁盘页号读写</h2>
       <p class="small muted">
-        命中则使用当前缓存并可读到暂停期最新改写；缺页时优先使用目标区外空槽重新缓存；
+        命中驻留槽则使用当前缓存并可读到暂停期最新改写；页在压缩池中则现场解压/改写、
+        <b>不访问后备盘</b>；其余缺页优先使用目标区外空槽重新缓存；
         区外无空槽则直读/直写后备盘。四槽分配后，原 VM 不会再使用新 VM 持有的槽。
       </p>
 
@@ -318,6 +457,8 @@
                 <td>
                   {% if p.cached_slot is not none %}
                     #{{ '%02d'|format(p.cached_slot) }}
+                  {% elif p.in_pool %}
+                    <span class="pool-tag">压缩池中（不访问后备盘）</span>
                   {% else %}
                     <span class="muted">未缓存 / 直写可能已更新</span>
                   {% endif %}

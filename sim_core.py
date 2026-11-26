@@ -6,8 +6,10 @@ transition and rollback rules can be tested with the standard library.
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
+import zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -18,6 +20,20 @@ TARGET_SIZE = 4
 DISK_PAGE_COUNT = 32
 OLD_VM = "old-vm"
 NEW_VM = "new-vm"
+
+# Compression pool configuration. Pool occupancy is measured in *compressed*
+# bytes; the default cap is deliberately small so swap-out / shrink / overflow
+# scenarios are easy to reproduce on the 16-slot sample.
+DEFAULT_POOL_CAP = 4096
+POOL_ROLE = "zpool"
+COMPRESSION = "zlib"
+
+# Tracks databases already initialized within this process. Restart recovery
+# (voiding uncommitted pool shrinks) must run only on the first initialization
+# of a database in a process, not on every new connection to the same DB.
+_INITIALIZED_DBS: set[str] = set()
+# Maps a live connection object id to its database path.
+_CONN_PATHS: dict[int, str] = {}
 
 
 class SimError(Exception):
@@ -35,6 +51,12 @@ class NotFoundError(SimError):
 
 
 class ConflictError(SimError):
+    status_code = 409
+
+
+class PoolOverflow(ConflictError):
+    """Raised when a pool write/swap-out cannot fit under the current cap."""
+
     status_code = 409
 
 
@@ -63,6 +85,17 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def compress_body(content: str) -> tuple[bytes, int]:
+    """Lossless zlib compression. Returns (blob, compressed byte length)."""
+    blob = zlib.compress(content.encode("utf-8"), level=9)
+    return blob, len(blob)
+
+
+def decompress_body(blob: bytes) -> str:
+    """Inverse of compress_body; verifies lossless round-trip."""
+    return zlib.decompress(blob).decode("utf-8")
+
+
 def connect(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=15)
     conn.row_factory = sqlite3.Row
@@ -73,6 +106,7 @@ def connect(db_path: str) -> sqlite3.Connection:
     except sqlite3.DatabaseError:
         # Some in-memory or unusual filesystems do not support WAL.
         pass
+    _CONN_PATHS[id(conn)] = db_path
     return conn
 
 
@@ -140,14 +174,86 @@ def init_db(conn: sqlite3.Connection) -> None:
         CREATE UNIQUE INDEX IF NOT EXISTS idx_one_old_slot_per_page
             ON slots(page_id)
             WHERE owner = 'old-vm' AND page_id IS NOT NULL;
+
+        -- Compression pool: swapped-out old-VM resident pages live here as
+        -- lossless zlib blobs. Pool pages never touch the backing disk.
+        CREATE TABLE IF NOT EXISTS pool_pages (
+            page_id INTEGER PRIMARY KEY CHECK (page_id BETWEEN 0 AND 65535),
+            compressed BLOB NOT NULL,
+            compressed_len INTEGER NOT NULL,
+            raw_len INTEGER NOT NULL,
+            dirty INTEGER NOT NULL DEFAULT 0 CHECK (dirty IN (0, 1)),
+            origin_slot INTEGER,
+            updated_at TEXT NOT NULL
+        );
+
+        -- Pool-shrink batches (operator lowers the compressed-byte cap).
+        CREATE TABLE IF NOT EXISTS pool_shrinks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            old_cap INTEGER NOT NULL,
+            new_cap INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            prepared_plan_json TEXT,
+            result_json TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        -- Staging area for a paused shrink: decompressed bodies prepared in
+        -- short transactions so guest reads/writes are never blocked.
+        CREATE TABLE IF NOT EXISTS pool_shrink_items (
+            shrink_id INTEGER NOT NULL,
+            page_id INTEGER NOT NULL,
+            target_slot INTEGER NOT NULL,
+            decompressed TEXT,
+            compressed_len INTEGER NOT NULL,
+            dirty INTEGER NOT NULL DEFAULT 0,
+            prepared_at TEXT,
+            PRIMARY KEY (shrink_id, page_id)
+        );
         """
     )
     count = conn.execute("SELECT COUNT(*) AS c FROM slots").fetchone()["c"]
     if count == 0:
         seed_sample(conn)
 
+    db_path = _CONN_PATHS.get(id(conn), f"anon-{id(conn)}")
+    is_fresh_process_init = db_path not in _INITIALIZED_DBS
+    if is_fresh_process_init:
+        # Restart recovery: a shrink whose commit did not finish is void. The
+        # old cap stays in force, no partial migration is left behind, and
+        # guest writes already committed in their own transactions remain.
+        pending = conn.execute(
+            """
+            SELECT id FROM pool_shrinks
+             WHERE status IN ('paused', 'preparing', 'rejected')
+            """
+        ).fetchall()
+        if pending:
+            ts = now_iso()
+            conn.executemany(
+                "UPDATE pool_shrinks SET status = 'void_restart', updated_at = ? WHERE id = ?",
+                [(ts, row["id"]) for row in pending],
+            )
+            conn.execute("DELETE FROM pool_shrink_items")
+            for row in pending:
+                add_event(
+                    conn,
+                    "pool_shrink_restart_void",
+                    f"重启恢复：缩池批次 {row['id']} 提交前重启，本次缩池作废，沿用旧上限。",
+                    {"shrink_id": row["id"]},
+                )
+            conn.commit()
+        _INITIALIZED_DBS.add(db_path)
+
+    if get_kv(conn, "pool_cap") is None:
+        set_kv(conn, "pool_cap", str(DEFAULT_POOL_CAP))
+        conn.commit()
+
 
 def reset_sample(conn: sqlite3.Connection) -> None:
+    db_path = _CONN_PATHS.get(id(conn))
     conn.executescript(
         """
         DROP TABLE IF EXISTS slots;
@@ -155,8 +261,13 @@ def reset_sample(conn: sqlite3.Connection) -> None:
         DROP TABLE IF EXISTS batches;
         DROP TABLE IF EXISTS events;
         DROP TABLE IF EXISTS kv;
+        DROP TABLE IF EXISTS pool_pages;
+        DROP TABLE IF EXISTS pool_shrinks;
+        DROP TABLE IF EXISTS pool_shrink_items;
         """
     )
+    if db_path is not None:
+        _INITIALIZED_DBS.discard(db_path)
     init_db(conn)
 
 
@@ -207,6 +318,9 @@ def seed_sample(conn: sqlite3.Connection) -> None:
         )
 
     for page_id in range(DISK_PAGE_COUNT):
+        # Repetitive padding keeps each page distinctive while giving zlib
+        # plenty of redundancy, so compressed bytes are visibly smaller.
+        padding = (f" PATTERN-P{page_id:02d}-REPEAT" * 24)
         conn.execute(
             """
             INSERT INTO disk_pages(page_id, content, write_count, updated_at)
@@ -214,7 +328,8 @@ def seed_sample(conn: sqlite3.Connection) -> None:
             """,
             (
                 page_id,
-                f"DISK-P{page_id:02d}: stable backing-page content; uncached pages can be faulted.",
+                f"DISK-P{page_id:02d}: stable backing-page content; uncached pages can be faulted."
+                + padding,
                 ts,
             ),
         )
@@ -224,8 +339,14 @@ def seed_sample(conn: sqlite3.Connection) -> None:
     # slot 1: clean page 1
     # slot 2: dirty page 2
     # slot 3: free
-    dirty0 = "LIVE-P00: dirty write in slot 0, not yet on backing disk."
-    dirty2 = "LIVE-P02: dirty write in slot 2, not yet on backing disk."
+    dirty0 = (
+        "LIVE-P00: dirty write in slot 0, not yet on backing disk."
+        + " LIVE-P00-PATTERN" * 24
+    )
+    dirty2 = (
+        "LIVE-P02: dirty write in slot 2, not yet on backing disk."
+        + " LIVE-P02-PATTERN" * 24
+    )
     clean1 = conn.execute(
         "SELECT content FROM disk_pages WHERE page_id = 1"
     ).fetchone()["content"]
@@ -898,10 +1019,760 @@ def get_disk_page(conn: sqlite3.Connection, page_id: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM disk_pages WHERE page_id = ?", (page_id,)).fetchone()
 
 
+# ---------------------------------------------------------------------------
+# Compression pool
+# ---------------------------------------------------------------------------
+
+
+def get_pool_cap(conn: sqlite3.Connection) -> int:
+    raw = get_kv(conn, "pool_cap")
+    return int(raw) if raw is not None else DEFAULT_POOL_CAP
+
+
+def get_pool_used(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(compressed_len), 0) AS used FROM pool_pages"
+    ).fetchone()
+    return int(row["used"])
+
+
+def get_pool_pages(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM pool_pages ORDER BY page_id"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_pool_page(conn: sqlite3.Connection, page_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM pool_pages WHERE page_id = ?", (page_id,)
+    ).fetchone()
+
+
+def validate_pool_cap(value: Any) -> int:
+    return as_int(value, "压缩池字节上限", 0, SLOT_COUNT * PAGE_SIZE)
+
+
+def _set_pool_cap(conn: sqlite3.Connection, cap: int) -> None:
+    set_kv(conn, "pool_cap", str(cap))
+
+
+def set_pool_cap(conn: sqlite3.Connection, cap: Any) -> dict[str, Any]:
+    """Raise/keep the cap immediately. Lowering it starts a paused shrink."""
+    new_cap = validate_pool_cap(cap)
+    old_cap = get_pool_cap(conn)
+    used = get_pool_used(conn)
+
+    if new_cap >= old_cap:
+        _set_pool_cap(conn, new_cap)
+        add_event(
+            conn,
+            "pool_cap_set",
+            f"压缩池字节上限 {old_cap} → {new_cap}；当前占用 {used} 字节，立即生效，无需迁移。",
+            {"old_cap": old_cap, "new_cap": new_cap, "used": used},
+        )
+        return {
+            "applied": True,
+            "old_cap": old_cap,
+            "new_cap": new_cap,
+            "used": used,
+            "shrink": None,
+            "message": "新上限不低于旧上限，已立即生效。",
+        }
+
+    # Lowering the cap: a shrink batch must migrate pool pages into free slots
+    # outside the compaction area before the new cap can take effect.
+    return create_pool_shrink(conn, new_cap)
+
+
+def swap_out_pages(
+    conn: sqlite3.Connection, page_ids: Any, *, _allow_overflow: bool = False
+) -> dict[str, Any]:
+    """Swap old-VM resident pages out into the compression pool.
+
+    All-or-nothing: every requested page must compress and fit before any
+    resident slot is freed. On failure the bodies and occupancy stay as they
+    were (the surrounding transaction rolls back).
+    """
+    if isinstance(page_ids, (str, bytes)) or not hasattr(page_ids, "__iter__"):
+        page_ids = [page_ids]
+    pids: list[int] = []
+    for raw in page_ids:
+        pid = as_int(raw, "换出页号", 0, DISK_PAGE_COUNT - 1)
+        if pid not in pids:
+            pids.append(pid)
+    if not pids:
+        raise ValidationError("至少指定一个要换出的页号")
+
+    with immediate_transaction(conn):
+        cap = get_pool_cap(conn)
+        used = get_pool_used(conn)
+        prepared: list[dict[str, Any]] = []
+        projected = used
+
+        for pid in pids:
+            if get_pool_page(conn, pid) is not None:
+                raise ValidationError(f"P{pid:02d} 已在压缩池中，不能重复换入")
+            slot = conn.execute(
+                "SELECT * FROM slots WHERE owner = ? AND page_id = ?",
+                (OLD_VM, pid),
+            ).fetchone()
+            if slot is None:
+                raise ConflictError(
+                    f"P{pid:02d} 没有原虚拟机驻留槽（未缓存或在池中），无法换出"
+                )
+            content = slot["content"] or ""
+            blob, clen = compress_body(content)
+            # Lossless round-trip verified before the resident slot is freed.
+            if decompress_body(blob) != content:
+                raise ConflictError(f"P{pid:02d} 压缩往返校验失败，拒绝换出")
+            projected += clen
+            prepared.append(
+                {
+                    "page_id": pid,
+                    "slot_no": slot["slot_no"],
+                    "blob": blob,
+                    "compressed_len": clen,
+                    "raw_len": len(content.encode("utf-8")),
+                    "dirty": int(slot["dirty"]),
+                }
+            )
+
+        if not _allow_overflow and projected > cap:
+            raise PoolOverflow(
+                f"压缩池放不下：换入后需 {projected} 字节，超过上限 {cap}"
+                f"（当前已用 {used}）；本次换出失败，正文和占用照旧。"
+            )
+
+        ts = now_iso()
+        for item in prepared:
+            conn.execute(
+                """
+                INSERT INTO pool_pages(
+                    page_id, compressed, compressed_len, raw_len,
+                    dirty, origin_slot, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["page_id"],
+                    item["blob"],
+                    item["compressed_len"],
+                    item["raw_len"],
+                    item["dirty"],
+                    item["slot_no"],
+                    ts,
+                ),
+            )
+            # Only now that the compressed copy is durably stored do we free
+            # the original resident slot.
+            conn.execute(
+                """
+                UPDATE slots
+                   SET owner = NULL, role = 'free', page_id = NULL,
+                       dirty = 0, content = NULL, updated_at = ?
+                 WHERE slot_no = ? AND owner = ? AND page_id = ?
+                """,
+                (ts, item["slot_no"], OLD_VM, item["page_id"]),
+            )
+
+        result = {
+            "mode": "swapped_out",
+            "page_ids": pids,
+            "swapped": [
+                {
+                    "page_id": item["page_id"],
+                    "origin_slot": item["slot_no"],
+                    "compressed_len": item["compressed_len"],
+                    "raw_len": item["raw_len"],
+                    "dirty": bool(item["dirty"]),
+                }
+                for item in prepared
+            ],
+            "pool_cap": cap,
+            "pool_used_before": used,
+            "pool_used_after": projected,
+            "message": (
+                f"已按页号换出 {len(prepared)} 页：正文无损压缩并存妥后才腾出原槽；"
+                f"池占用 {used} → {projected} 字节（上限 {cap}）。"
+            ),
+        }
+        add_event(conn, "pool_swap_out", result["message"], {
+            "page_ids": pids,
+            "used_before": used,
+            "used_after": projected,
+            "cap": cap,
+        })
+        return result
+
+
+def _write_pool_page(
+    conn: sqlite3.Connection, pid: int, content: str
+) -> dict[str, Any]:
+    """Rewrite a page that currently lives in the pool.
+
+    Three placements are allowed; the first feasible one wins:
+      1. keep the new body in the pool if it fits;
+      2. migrate it into a free slot outside the compaction area;
+      3. swap it with an old-VM resident page outside the area (the displaced
+         page moves into the pool, which must still fit).
+    """
+    pool = get_pool_page(conn, pid)
+    if pool is None:
+        raise ConflictError(f"P{pid:02d} 不在压缩池中")
+
+    cap = get_pool_cap(conn)
+    used_before = get_pool_used(conn)
+    ts = now_iso()
+    blob, clen = compress_body(content)
+    if decompress_body(blob) != content:
+        raise ConflictError(f"P{pid:02d} 压缩往返校验失败，拒绝改写")
+
+    target = get_active_target(conn)
+    free_slots = [row["slot_no"] for row in external_free_slots(conn, target)]
+    resident_outside = [
+        row
+        for row in conn.execute(
+            "SELECT * FROM slots WHERE owner = ? AND page_id IS NOT NULL ORDER BY slot_no",
+            (OLD_VM,),
+        ).fetchall()
+        if target is None or row["slot_no"] not in target_slot_numbers(target)
+    ]
+
+    # Strategy 1: new compressed body stays in the pool.
+    if used_before - int(pool["compressed_len"]) + clen <= cap:
+        conn.execute(
+            """
+            UPDATE pool_pages
+               SET compressed = ?, compressed_len = ?, raw_len = ?,
+                   dirty = 1, updated_at = ?
+             WHERE page_id = ?
+            """,
+            (blob, clen, len(content.encode("utf-8")), ts, pid),
+        )
+        used_after = used_before - int(pool["compressed_len"]) + clen
+        result = {
+            "mode": "pool_rewrite_in_pool",
+            "page_id": pid,
+            "slot_no": None,
+            "dirty": True,
+            "content": content,
+            "pool_cap": cap,
+            "pool_used_before": used_before,
+            "pool_used_after": used_after,
+            "message": (
+                f"改写池页 P{pid:02d}：新正文仍留池中（{clen} 压缩字节），"
+                f"池占用 {used_before} → {used_after}。"
+            ),
+        }
+        add_event(conn, "pool_rewrite", result["message"], {
+            "page_id": pid,
+            "strategy": "stay",
+            "used_after": used_after,
+        })
+        return result
+
+    # Strategy 2: move the page into a free slot outside the compaction area.
+    if free_slots:
+        dest = free_slots[0]
+        conn.execute("DELETE FROM pool_pages WHERE page_id = ?", (pid,))
+        conn.execute(
+            """
+            UPDATE slots
+               SET owner = ?, role = 'cache', page_id = ?, dirty = 1,
+                   content = ?, updated_at = ?
+             WHERE slot_no = ? AND owner IS NULL AND page_id IS NULL
+            """,
+            (OLD_VM, pid, content, ts, dest),
+        )
+        used_after = used_before - int(pool["compressed_len"])
+        result = {
+            "mode": "pool_rewrite_to_free_slot",
+            "page_id": pid,
+            "slot_no": dest,
+            "dirty": True,
+            "content": content,
+            "pool_cap": cap,
+            "pool_used_before": used_before,
+            "pool_used_after": used_after,
+            "message": (
+                f"改写池页 P{pid:02d}：池中放不下，新正文已迁入整理区外空槽 {dest}；"
+                f"池占用 {used_before} → {used_after}。"
+            ),
+        }
+        add_event(conn, "pool_rewrite", result["message"], {
+            "page_id": pid,
+            "strategy": "migrate_free",
+            "slot_no": dest,
+            "used_after": used_after,
+        })
+        return result
+
+    # Strategy 3: exchange with a resident old-VM page outside the area.
+    for victim in resident_outside:
+        victim_pid = victim["page_id"]
+        if victim_pid == pid:
+            continue
+        v_blob, v_clen = compress_body(victim["content"] or "")
+        # Pool loses pid's old bytes, gains the victim's compressed bytes.
+        if used_before - int(pool["compressed_len"]) + v_clen <= cap:
+            if decompress_body(v_blob) != (victim["content"] or ""):
+                continue
+            victim_slot = victim["slot_no"]
+            # Remove pid from pool, then write its new body into the victim slot.
+            conn.execute("DELETE FROM pool_pages WHERE page_id = ?", (pid,))
+            conn.execute(
+                """
+                UPDATE slots
+                   SET page_id = ?, dirty = 1, content = ?, updated_at = ?
+                 WHERE slot_no = ? AND owner = ?
+                """,
+                (pid, content, ts, victim_slot, OLD_VM),
+            )
+            # The displaced victim is compressed into the pool.
+            conn.execute(
+                """
+                INSERT INTO pool_pages(
+                    page_id, compressed, compressed_len, raw_len,
+                    dirty, origin_slot, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    victim_pid,
+                    v_blob,
+                    v_clen,
+                    len((victim["content"] or "").encode("utf-8")),
+                    int(victim["dirty"]),
+                    victim_slot,
+                    ts,
+                ),
+            )
+            used_after = used_before - int(pool["compressed_len"]) + v_clen
+            result = {
+                "mode": "pool_rewrite_swap",
+                "page_id": pid,
+                "slot_no": victim_slot,
+                "swapped_page_id": victim_pid,
+                "dirty": True,
+                "content": content,
+                "pool_cap": cap,
+                "pool_used_before": used_before,
+                "pool_used_after": used_after,
+                "message": (
+                    f"改写池页 P{pid:02d}：与区外驻留页 P{victim_pid:02d}（槽 {victim_slot}）"
+                    f"交换，新正文写入槽 {victim_slot}，P{victim_pid:02d} 压缩入池（{v_clen} 字节）；"
+                    f"池占用 {used_before} → {used_after}。"
+                ),
+            }
+            add_event(conn, "pool_rewrite", result["message"], {
+                "page_id": pid,
+                "strategy": "swap",
+                "victim_page_id": victim_pid,
+                "victim_slot": victim_slot,
+                "used_after": used_after,
+            })
+            return result
+
+    raise PoolOverflow(
+        f"P{pid:02d} 改写失败：新正文留池超限，区外既无空槽也无可交换的驻留页；"
+        "正文和池占用照旧。"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pool shrinking (lowering the compressed-byte cap)
+# ---------------------------------------------------------------------------
+
+
+def _plan_shrink(
+    conn: sqlite3.Connection, new_cap: int
+) -> tuple[list[dict[str, Any]], list[int], int, int]:
+    """Pick pool pages to evict so pool usage fits ``new_cap``.
+
+    Greedy largest-first against the currently free slots outside the active
+    compaction area. Returns (items, free_slot_numbers, used, cap).
+    """
+    cap = get_pool_cap(conn)
+    used = get_pool_used(conn)
+    target = get_active_target(conn)
+    free_slots = [row["slot_no"] for row in external_free_slots(conn, target)]
+    pool = get_pool_pages(conn)
+
+    if new_cap >= cap:
+        raise ValidationError("只有下调上限才需要缩池")
+    if used <= new_cap:
+        return [], free_slots, used, cap
+
+    need = used - new_cap
+    # Evict the biggest compressed pages first: fewest moves, most relief.
+    candidates = sorted(pool, key=lambda row: -int(row["compressed_len"]))
+    items: list[dict[str, Any]] = []
+    freed = 0
+    for row in candidates:
+        if freed >= need:
+            break
+        if len(items) >= len(free_slots):
+            break
+        items.append(
+            {
+                "page_id": row["page_id"],
+                "target_slot": free_slots[len(items)],
+                "decompressed": decompress_body(row["compressed"]),
+                "compressed_len": int(row["compressed_len"]),
+                "dirty": int(row["dirty"]),
+            }
+        )
+        freed += int(row["compressed_len"])
+
+    if freed < need:
+        raise ConflictError(
+            f"无处安置：要达标需迁出至少 {need} 压缩字节，区外仅 {len(free_slots)} 个空槽、"
+            f"可迁出 {freed} 字节；本次缩池作废，沿用旧上限 {cap}。"
+        )
+    return items, free_slots, used, cap
+
+
+def get_current_shrink_id(conn: sqlite3.Connection) -> int | None:
+    raw = get_kv(conn, "current_shrink_id")
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def get_current_shrink(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    shrink_id = get_current_shrink_id(conn)
+    if shrink_id is None:
+        row = conn.execute(
+            "SELECT * FROM pool_shrinks ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM pool_shrinks WHERE id = ?", (shrink_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    data = dict(row)
+    data["prepared_plan"] = (
+        json.loads(data.pop("prepared_plan_json")) if data.get("prepared_plan_json") else None
+    )
+    data["result"] = (
+        json.loads(data.pop("result_json")) if data.get("result_json") else None
+    )
+    items = conn.execute(
+        "SELECT * FROM pool_shrink_items WHERE shrink_id = ? ORDER BY page_id",
+        (data["id"],),
+    ).fetchall()
+    data["staged_items"] = [dict(item) for item in items]
+    return data
+
+
+def _cancel_stale_shrinks(conn: sqlite3.Connection, ts: str) -> None:
+    current = get_current_shrink_id(conn)
+    if current is not None:
+        conn.execute(
+            """
+            UPDATE pool_shrinks SET status = 'cancelled', updated_at = ?
+             WHERE id = ? AND status IN ('paused', 'preparing', 'rejected')
+            """,
+            (ts, current),
+        )
+        conn.execute("DELETE FROM pool_shrink_items WHERE shrink_id = ?", (current,))
+
+
+def create_pool_shrink(conn: sqlite3.Connection, new_cap: Any) -> dict[str, Any]:
+    new_cap = validate_pool_cap(new_cap)
+    old_cap = get_pool_cap(conn)
+    used = get_pool_used(conn)
+
+    if new_cap >= old_cap:
+        return set_pool_cap(conn, new_cap)
+    if used <= new_cap:
+        # Nothing to move: the lower cap is already satisfied.
+        _set_pool_cap(conn, new_cap)
+        add_event(
+            conn,
+            "pool_cap_set",
+            f"压缩池上限 {old_cap} → {new_cap}；当前占用 {used} 已达标，立即生效。",
+            {"old_cap": old_cap, "new_cap": new_cap, "used": used},
+        )
+        return {
+            "applied": True,
+            "old_cap": old_cap,
+            "new_cap": new_cap,
+            "used": used,
+            "shrink": None,
+            "message": "当前占用已不高于新上限，已立即生效。",
+        }
+
+    ts = now_iso()
+    with immediate_transaction(conn):
+        # Planning reads the latest slots/pool; decompression happens here in a
+        # short transaction, so guest reads and writes are not blocked.
+        items, free_slots, used_now, cap_now = _plan_shrink(conn, new_cap)
+        _cancel_stale_shrinks(conn, ts)
+        cur = conn.execute(
+            """
+            INSERT INTO pool_shrinks(
+                old_cap, new_cap, status, prepared_plan_json,
+                result_json, error, created_at, updated_at
+            ) VALUES (?, ?, 'paused', ?, NULL, NULL, ?, ?)
+            """,
+            (
+                old_cap,
+                new_cap,
+                json.dumps(
+                    {
+                        "planned_items": [
+                            {k: v for k, v in item.items() if k != "decompressed"}
+                            for item in items
+                        ],
+                        "outside_free_slots": free_slots,
+                        "used": used_now,
+                        "cap": cap_now,
+                        "prepared_at": ts,
+                    },
+                    ensure_ascii=False,
+                ),
+                ts,
+                ts,
+            ),
+        )
+        shrink_id = cur.lastrowid
+        conn.executemany(
+            """
+            INSERT INTO pool_shrink_items(
+                shrink_id, page_id, target_slot, decompressed,
+                compressed_len, dirty, prepared_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    shrink_id,
+                    item["page_id"],
+                    item["target_slot"],
+                    item["decompressed"],
+                    item["compressed_len"],
+                    item["dirty"],
+                    ts,
+                )
+                for item in items
+            ],
+        )
+        set_kv(conn, "current_shrink_id", str(shrink_id))
+
+    add_event(
+        conn,
+        "pool_shrink_prepared",
+        (
+            f"缩池批次 {shrink_id} 已解压准备 {len(items)} 个池页，暂停提交；"
+            f"目标上限 {new_cap} 字节（旧上限 {old_cap}，当前占用 {used}）。"
+            "来宾读写照常，继续时按最新正文、槽位和整理区重选。"
+        ),
+        {
+            "shrink_id": shrink_id,
+            "new_cap": new_cap,
+            "pages": [item["page_id"] for item in items],
+        },
+    )
+    shrink = get_current_shrink(conn)
+    return {
+        "applied": False,
+        "old_cap": old_cap,
+        "new_cap": new_cap,
+        "used": used,
+        "shrink": shrink,
+        "message": "已准备缩池并暂停提交；来宾可继续读写，确认后提交。",
+    }
+
+
+def resume_pool_shrink(conn: sqlite3.Connection, shrink_id: Any) -> dict[str, Any]:
+    sid = as_int(shrink_id, "缩池批次号", 1, 2_000_000_000)
+    shrink = conn.execute(
+        "SELECT * FROM pool_shrinks WHERE id = ?", (sid,)
+    ).fetchone()
+    if shrink is None:
+        raise NotFoundError(f"找不到缩池批次 {sid}")
+    if dict(shrink)["status"] not in ("paused", "rejected"):
+        raise ConflictError(
+            f"缩池批次 {sid} 状态为 {dict(shrink)['status']}，不能继续提交"
+        )
+
+    new_cap = int(shrink["new_cap"])
+    with immediate_transaction(conn):
+        # Re-plan from scratch against the *latest* pool, slots and compaction
+        # area. Guest edits and faults during the pause are already committed.
+        items, free_slots, used, cap = _plan_shrink(conn, new_cap)
+        ts = now_iso()
+
+        # Re-prepare bodies that changed since staging. This stays inside one
+        # short transaction; long guest I/O never waits on decompression.
+        conn.execute("DELETE FROM pool_shrink_items WHERE shrink_id = ?", (sid,))
+        conn.executemany(
+            """
+            INSERT INTO pool_shrink_items(
+                shrink_id, page_id, target_slot, decompressed,
+                compressed_len, dirty, prepared_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    sid,
+                    item["page_id"],
+                    item["target_slot"],
+                    item["decompressed"],
+                    item["compressed_len"],
+                    item["dirty"],
+                    ts,
+                )
+                for item in items
+            ],
+        )
+
+        # Atomic commit: migrate every selected pool page, then lower the cap.
+        migrated: list[dict[str, Any]] = []
+        for item in items:
+            pid = item["page_id"]
+            dest = item["target_slot"]
+            pool = get_pool_page(conn, pid)
+            dest_row = conn.execute(
+                "SELECT * FROM slots WHERE slot_no = ?", (dest,)
+            ).fetchone()
+            if pool is None:
+                raise ConflictError(f"待迁池页 P{pid:02d} 已不在池中，需重选")
+            if dest_row is None or dest_row["owner"] is not None or dest_row["page_id"] is not None:
+                raise ConflictError(f"目标空槽 {dest} 已被占用，需重选")
+            body = decompress_body(pool["compressed"])
+            conn.execute("DELETE FROM pool_pages WHERE page_id = ?", (pid,))
+            cur = conn.execute(
+                """
+                UPDATE slots
+                   SET owner = ?, role = 'cache', page_id = ?, dirty = ?,
+                       content = ?, updated_at = ?
+                 WHERE slot_no = ? AND owner IS NULL AND page_id IS NULL
+                """,
+                (OLD_VM, pid, int(pool["dirty"]), body, ts, dest),
+            )
+            if cur.rowcount != 1:
+                raise ConflictError(f"区外空槽 {dest} 在提交时已被占用，整批撤销")
+            migrated.append(
+                {
+                    "page_id": pid,
+                    "target_slot": dest,
+                    "compressed_len": int(pool["compressed_len"]),
+                    "dirty": bool(pool["dirty"]),
+                }
+            )
+
+        used_after = get_pool_used(conn)
+        if used_after > new_cap:
+            # Defensive: planning guarantees this cannot happen.
+            raise ConflictError("缩池后仍超上限，整批撤销")
+        _set_pool_cap(conn, new_cap)
+        result = {
+            "applied": True,
+            "old_cap": cap,
+            "new_cap": new_cap,
+            "used_before": used,
+            "used_after": used_after,
+            "migrated": migrated,
+            "committed_at": ts,
+        }
+        conn.execute(
+            """
+            UPDATE pool_shrinks
+               SET status = 'applied', prepared_plan_json = ?,
+                   result_json = ?, error = NULL, updated_at = ?
+             WHERE id = ?
+            """,
+            (
+                json.dumps(
+                    {
+                        "planned_items": [
+                            {k: v for k, v in item.items() if k != "decompressed"}
+                            for item in items
+                        ],
+                        "outside_free_slots": free_slots,
+                        "used": used,
+                        "cap": cap,
+                        "replanned_at": ts,
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(result, ensure_ascii=False),
+                ts,
+                sid,
+            ),
+        )
+        delete_kv(conn, "current_shrink_id")
+        add_event(
+            conn,
+            "pool_shrink_applied",
+            (
+                f"缩池批次 {sid} 提交：整批迁出 {len(migrated)} 个池页到区外空槽，"
+                f"新上限 {new_cap} 与整批页位一起生效；池占用 {used} → {used_after}。"
+            ),
+            result,
+        )
+        return {"result": result, "shrink": get_current_shrink(conn)}
+
+    # Errors propagate; the immediate_transaction context rolls everything back.
+
+
+def reject_pool_shrink(conn: sqlite3.Connection, shrink_id: Any) -> None:
+    sid = as_int(shrink_id, "缩池批次号", 1, 2_000_000_000)
+    with immediate_transaction(conn):
+        shrink = conn.execute(
+            "SELECT * FROM pool_shrinks WHERE id = ?", (sid,)
+        ).fetchone()
+        if shrink is None:
+            raise NotFoundError(f"找不到缩池批次 {sid}")
+        if dict(shrink)["status"] not in ("paused", "rejected"):
+            raise ConflictError(f"缩池批次 {sid} 当前状态不可作废")
+        ts = now_iso()
+        conn.execute(
+            "UPDATE pool_shrinks SET status = 'rejected', updated_at = ? WHERE id = ?",
+            (ts, sid),
+        )
+        conn.execute("DELETE FROM pool_shrink_items WHERE shrink_id = ?", (sid,))
+        if get_current_shrink_id(conn) == sid:
+            delete_kv(conn, "current_shrink_id")
+        add_event(
+            conn,
+            "pool_shrink_rejected",
+            f"缩池批次 {sid} 已作废：沿用旧上限 {shrink['old_cap']}，未留下部分迁移。",
+            {"shrink_id": sid, "old_cap": shrink["old_cap"]},
+        )
+
+
 def guest_read(conn: sqlite3.Connection, page_id: Any) -> dict[str, Any]:
     pid = as_int(page_id, "磁盘页号", 0, DISK_PAGE_COUNT - 1)
 
     with immediate_transaction(conn):
+        # Pool pages are served from compressed storage and never reach disk.
+        pooled = get_pool_page(conn, pid)
+        if pooled is not None:
+            content = decompress_body(pooled["compressed"])
+            result = {
+                "mode": "pool_hit",
+                "page_id": pid,
+                "slot_no": None,
+                "pool_origin_slot": pooled["origin_slot"],
+                "dirty": bool(pooled["dirty"]),
+                "content": content,
+                "compressed_len": pooled["compressed_len"],
+                "message": (
+                    f"命中压缩池中的 P{pid:02d}：现场解压返回，不访问后备盘"
+                    f"（占用 {pooled['compressed_len']} 压缩字节）。"
+                ),
+            }
+            add_event(conn, "guest_read_pool_hit", result["message"], {
+                "page_id": pid,
+                "compressed_len": pooled["compressed_len"],
+            })
+            return result
+
         cached = conn.execute(
             "SELECT * FROM slots WHERE owner = ? AND page_id = ?", (OLD_VM, pid)
         ).fetchone()
@@ -977,6 +1848,10 @@ def guest_write(
         raise ValidationError(f"页内容不能超过 {PAGE_SIZE} 字节")
 
     with immediate_transaction(conn):
+        # A page in the pool follows the three pool-rewrite placement rules.
+        if get_pool_page(conn, pid) is not None:
+            return _write_pool_page(conn, pid, content)
+
         cached = conn.execute(
             "SELECT * FROM slots WHERE owner = ? AND page_id = ?", (OLD_VM, pid)
         ).fetchone()
@@ -1063,8 +1938,14 @@ def get_state(conn: sqlite3.Connection) -> dict[str, Any]:
             (OLD_VM,),
         )
     }
+    pooled_pages = get_pool_pages(conn)
+    pooled_ids = {page["page_id"] for page in pooled_pages}
+    # BLOBs are not JSON serializable; expose base64 for API/UI consumers.
+    for page in pooled_pages:
+        page["compressed_b64"] = base64.b64encode(page.pop("compressed")).decode("ascii")
     for page in disk:
         page["cached_slot"] = cached_slot_by_page.get(page["page_id"])
+        page["in_pool"] = page["page_id"] in pooled_ids
 
     events = [
         dict(row)
@@ -1099,6 +1980,10 @@ def get_state(conn: sqlite3.Connection) -> dict[str, Any]:
     new_count = sum(1 for slot in slots if slot["owner"] == NEW_VM)
     dirty_count = sum(1 for slot in slots if slot["owner"] == OLD_VM and slot["dirty"])
 
+    pool_cap = get_pool_cap(conn)
+    pool_used = get_pool_used(conn)
+    shrink = get_current_shrink(conn)
+
     return {
         "slots": slots,
         "disk_pages": disk,
@@ -1107,12 +1992,29 @@ def get_state(conn: sqlite3.Connection) -> dict[str, Any]:
         "live_plan": live_plan,
         "active_target_start": target,
         "allocation": allocation,
-        "choices": {"target_starts": [0, 4, 8, 12], "disk_pages": list(range(DISK_PAGE_COUNT))},
+        "pool": {
+            "cap": pool_cap,
+            "used": pool_used,
+            "available": max(0, pool_cap - pool_used),
+            "page_count": len(pooled_pages),
+            "pages": pooled_pages,
+            "page_ids": sorted(pooled_ids),
+            "default_cap": DEFAULT_POOL_CAP,
+            "compression": COMPRESSION,
+        },
+        "current_shrink": shrink,
+        "choices": {
+            "target_starts": [0, 4, 8, 12],
+            "disk_pages": list(range(DISK_PAGE_COUNT)),
+            "pool_caps": [0, 256, 512, 1024, 2048, 4096, 8192],
+        },
         "stats": {
             "free_slots": free_count,
             "old_vm_slots": old_count,
             "new_vm_slots": new_count,
             "dirty_slots": dirty_count,
             "outside_free_slots": len(external_free_slots(conn, target)),
+            "pool_pages": len(pooled_pages),
+            "pool_used": pool_used,
         },
     }

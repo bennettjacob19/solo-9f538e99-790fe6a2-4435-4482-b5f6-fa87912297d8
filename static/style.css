@@ -100,6 +100,35 @@ main { padding: 0 clamp(16px, 3vw, 36px) 40px; }
 .legend .l-clean::before { background: #bfdbfe; }
 .legend .l-dirty::before { background: #fecaca; }
 .legend .l-new::before { background: #ddd6fe; }
+.legend .l-pool::before { background: #ccfbf1; border: 1px solid #2dd4bf; }
+
+/* Compression pool */
+.pool-meter { margin: 6px 0 14px; }
+.pool-meter-head { font-size: .92rem; color: #344054; margin-bottom: 6px; }
+.meter-track {
+  height: 14px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+.meter-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #2dd4bf, #0d9488);
+  border-radius: 999px;
+  transition: width .25s ease;
+}
+.pool-tag {
+  display: inline-block;
+  background: #ccfbf1;
+  color: #115e59;
+  border: 1px solid #2dd4bf;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: .78rem;
+  font-weight: 700;
+}
+.badge.pool { background: #ccfbf1; color: #115e59; }
 
 form.inline { display: inline; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; align-items: end; }

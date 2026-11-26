@@ -184,6 +184,96 @@ def ui_guest():
 
 
 # ---------------------------------------------------------------------------
+# Compression pool: HTML form routes
+# ---------------------------------------------------------------------------
+
+
+def parse_page_ids(raw: Any) -> list[int]:
+    if isinstance(raw, list):
+        tokens = raw
+    else:
+        tokens = str(raw or "").replace("，", ",").split(",")
+    page_ids: list[int] = []
+    for token in tokens:
+        token = str(token).strip().lstrip("Pp")
+        if not token:
+            continue
+        pid = sim.as_int(token, "换出页号", 0, sim.DISK_PAGE_COUNT - 1)
+        if pid not in page_ids:
+            page_ids.append(pid)
+    if not page_ids:
+        raise sim.ValidationError("请填写至少一个要换出的页号（逗号分隔）")
+    return page_ids
+
+
+@app.post("/ui/pool/swap-out")
+def ui_pool_swap_out():
+    db = get_db()
+    try:
+        result = sim.swap_out_pages(db, parse_page_ids(request.form.get("page_ids")))
+        flash(result["message"], "ok")
+    except sim.SimError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("index") + "#pool")
+
+
+@app.post("/ui/pool/cap")
+def ui_pool_cap():
+    db = get_db()
+    try:
+        result = sim.set_pool_cap(db, request.form.get("cap"))
+        if result["applied"]:
+            flash(result["message"], "ok")
+        else:
+            flash(result["message"], "info")
+    except sim.SimError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("index") + "#pool")
+
+
+@app.post("/ui/pool/shrink/resume")
+def ui_pool_shrink_resume():
+    db = get_db()
+    shrink_id = request.form.get("shrink_id", type=int) or sim.get_current_shrink_id(db)
+    if shrink_id is None:
+        flash("当前没有待提交的缩池批次。", "error")
+        return redirect(url_for("index") + "#pool")
+    try:
+        outcome = sim.resume_pool_shrink(db, shrink_id)
+        result = outcome["result"]
+        flash(
+            f"缩池已提交：整批迁出 {len(result['migrated'])} 个池页，"
+            f"新上限 {result['new_cap']} 与整批页位一起生效，"
+            f"池占用 {result['used_before']} → {result['used_after']} 字节。",
+            "ok",
+        )
+    except sim.SimError as exc:
+        # Rejected/no-placement: mark the paused shrink rejected so the UI
+        # keeps the old cap and offers a fresh attempt.
+        try:
+            sim.reject_pool_shrink(db, shrink_id)
+        except sim.SimError:
+            pass
+        flash(f"缩池失败并作废，沿用旧上限：{exc}", "error")
+    return redirect(url_for("index") + "#pool")
+
+
+@app.post("/ui/pool/shrink/cancel")
+def ui_pool_shrink_cancel():
+    db = get_db()
+    shrink_id = request.form.get("shrink_id", type=int) or sim.get_current_shrink_id(db)
+    if shrink_id is None:
+        flash("当前没有待提交的缩池批次。", "error")
+        return redirect(url_for("index") + "#pool")
+    try:
+        sim.reject_pool_shrink(db, shrink_id)
+        flash("本次缩池已作废，沿用旧上限，未留下部分迁移。", "info")
+    except sim.SimError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("index") + "#pool")
+
+
+# ---------------------------------------------------------------------------
 # JSON API: convenient for scripts and automated checks
 # ---------------------------------------------------------------------------
 
@@ -272,6 +362,42 @@ def api_guest_write():
         marker=bool(data.get("marker", False)),
     )
     return jsonify(result)
+
+
+@app.post("/api/pool/swap-out")
+def api_pool_swap_out():
+    data = request_data()
+    raw = data.get("page_ids", data.get("page_id"))
+    result = sim.swap_out_pages(get_db(), parse_page_ids(raw))
+    return jsonify(result), 200
+
+
+@app.post("/api/pool/cap")
+def api_pool_cap():
+    data = request_data()
+    result = sim.set_pool_cap(get_db(), data.get("cap"))
+    return jsonify(result)
+
+
+@app.post("/api/pool/shrinks/<int:shrink_id>/resume")
+def api_pool_shrink_resume(shrink_id: int):
+    try:
+        outcome = sim.resume_pool_shrink(get_db(), shrink_id)
+    except sim.SimError as exc:
+        # No placement / stale state: void this shrink so the old cap stays in
+        # force and no partial migration remains.
+        try:
+            sim.reject_pool_shrink(get_db(), shrink_id)
+        except sim.SimError:
+            pass
+        return jsonify({"error": str(exc), "status": "rejected"}), 409
+    return jsonify(outcome)
+
+
+@app.post("/api/pool/shrinks/<int:shrink_id>/cancel")
+def api_pool_shrink_cancel(shrink_id: int):
+    sim.reject_pool_shrink(get_db(), shrink_id)
+    return jsonify(sim.get_state(get_db()))
 
 
 def batch_to_response(db, batch):

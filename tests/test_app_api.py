@@ -73,6 +73,73 @@ class FlaskApiTest(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         self.assertIn("4 的倍数", response.json["error"])
 
+    def test_pool_swap_out_read_and_overflow_http(self):
+        # Swap a resident page into the pool through the JSON API.
+        out = self.client.post("/api/pool/swap-out", json={"page_ids": [0]})
+        self.assertEqual(200, out.status_code)
+        self.assertEqual("swapped_out", out.json["mode"])
+        self.assertEqual([0], out.json["page_ids"])
+        self.assertGreater(out.json["pool_used_after"], 0)
+
+        # Pool read never touches the backing disk.
+        read = self.client.post("/api/guest/read", json={"page_id": 0})
+        self.assertEqual("pool_hit", read.json["mode"])
+        self.assertIsNone(read.json["slot_no"])
+        self.assertIn("LIVE-P00", read.json["content"])
+
+        state = self.client.get("/api/state").json
+        self.assertIn(0, state["pool"]["page_ids"])
+        self.assertGreaterEqual(state["pool"]["cap"], state["pool"]["used"])
+
+        # A cap smaller than any compressed page makes a swap-out fail with
+        # 409 and change nothing. (Lowering below current usage starts a
+        # shrink, so reset first and set a tiny cap on an empty pool.)
+        self.client.post("/api/reset")
+        self.client.post("/api/pool/cap", json={"cap": 1})
+        overflow = self.client.post("/api/pool/swap-out", json={"page_ids": [2]})
+        self.assertEqual(409, overflow.status_code)
+        self.assertIn("压缩池放不下", overflow.json["error"])
+        state_after = self.client.get("/api/state").json
+        self.assertEqual([], state_after["pool"]["page_ids"])
+
+    def test_pool_shrink_pause_resume_http(self):
+        # Generous cap, two pages in the pool, then lower the cap.
+        self.client.post("/api/pool/cap", json={"cap": 65536})
+        self.client.post("/api/pool/swap-out", json={"page_ids": [0, 2]})
+        state = self.client.get("/api/state").json
+        used = state["pool"]["used"]
+        target = used - 70  # evicting one ~79-byte page is enough
+
+        prepared = self.client.post("/api/pool/cap", json={"cap": target})
+        self.assertEqual(200, prepared.status_code)
+        self.assertFalse(prepared.json["applied"])
+        shrink_id = prepared.json["shrink"]["id"]
+        # Old cap stays in force while the shrink is paused.
+        self.assertEqual(65536, self.client.get("/api/state").json["pool"]["cap"])
+
+        committed = self.client.post(
+            f"/api/pool/shrinks/{shrink_id}/resume", json={}
+        )
+        self.assertEqual(200, committed.status_code)
+        self.assertTrue(committed.json["result"]["applied"])
+        final = self.client.get("/api/state").json
+        self.assertEqual(target, final["pool"]["cap"])
+        self.assertLessEqual(final["pool"]["used"], target)
+
+    def test_pool_ui_forms_render_and_redirect(self):
+        page = self.client.get("/")
+        self.assertEqual(200, page.status_code)
+        self.assertIn("压缩池".encode(), page.data)
+
+        resp = self.client.post(
+            "/ui/pool/swap-out",
+            data={"page_ids": "0, 2"},
+            follow_redirects=True,
+        )
+        self.assertEqual(200, resp.status_code)
+        state = self.client.get("/api/state").json
+        self.assertEqual({0, 2}, set(state["pool"]["page_ids"]))
+
 
 if __name__ == "__main__":
     unittest.main()
